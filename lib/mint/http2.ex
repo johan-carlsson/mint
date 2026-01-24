@@ -224,7 +224,19 @@ defmodule Mint.HTTP2 do
     private: %{},
 
     # Logging
-    log: false
+    log: false,
+
+    # Flow control options (added by ReactiveProxy fork)
+    # When false, WINDOW_UPDATE frames are not sent automatically.
+    # Use acknowledge_data/3 to manually send WINDOW_UPDATE.
+    auto_window_update: true,
+
+    # Pending window updates per stream (stream_id => bytes)
+    # Only used when auto_window_update is false
+    pending_window_updates: %{},
+
+    # Pending connection-level window update
+    pending_connection_window_update: 0
   ]
 
   defmacrop log(conn, level, message) do
@@ -798,6 +810,227 @@ defmodule Mint.HTTP2 do
   end
 
   @doc """
+  Gets the pending window update bytes for a stream or connection.
+
+  When `auto_window_update` is `false`, this returns the number of bytes
+  that have been received but not yet acknowledged via `acknowledge_data/3`.
+
+  ## Examples
+
+      Mint.HTTP2.get_pending_window_update(conn, :connection)
+      #=> 16384
+
+      Mint.HTTP2.get_pending_window_update(conn, {:request, request_ref})
+      #=> 8192
+
+  """
+  @spec get_pending_window_update(t(), :connection | {:request, Types.request_ref()}) ::
+          non_neg_integer()
+  def get_pending_window_update(%__MODULE__{} = conn, :connection) do
+    conn.pending_connection_window_update
+  end
+
+  def get_pending_window_update(%__MODULE__{} = conn, {:request, request_ref}) do
+    case Map.fetch(conn.ref_to_stream_id, request_ref) do
+      {:ok, stream_id} ->
+        Map.get(conn.pending_window_updates, stream_id, 0)
+
+      :error ->
+        0
+    end
+  end
+
+  @doc """
+  Acknowledges received data and sends WINDOW_UPDATE frames.
+
+  When `auto_window_update` is `false`, you must call this function to
+  send WINDOW_UPDATE frames to the server. This allows you to implement
+  backpressure by controlling when the server is allowed to send more data.
+
+  The `bytes` parameter specifies how many bytes to acknowledge. If `bytes`
+  is `:all`, all pending bytes for the stream (and connection) are acknowledged.
+
+  Returns `{:ok, conn}` on success, or `{:error, conn, reason}` on failure.
+
+  ## Examples
+
+      # Acknowledge all pending data for a specific request
+      {:ok, conn} = Mint.HTTP2.acknowledge_data(conn, request_ref, :all)
+
+      # Acknowledge a specific number of bytes
+      {:ok, conn} = Mint.HTTP2.acknowledge_data(conn, request_ref, 8192)
+
+      # Acknowledge connection-level only (for all streams)
+      {:ok, conn} = Mint.HTTP2.acknowledge_connection_data(conn, :all)
+
+  """
+  @spec acknowledge_data(t(), Types.request_ref(), :all | pos_integer()) ::
+          {:ok, t()} | {:error, t(), Types.error()}
+  def acknowledge_data(%__MODULE__{} = conn, request_ref, bytes) do
+    case Map.fetch(conn.ref_to_stream_id, request_ref) do
+      {:ok, stream_id} ->
+        do_acknowledge_data(conn, stream_id, bytes)
+
+      :error ->
+        {:error, conn, wrap_error({:stream_not_found, request_ref})}
+    end
+  end
+
+  defp do_acknowledge_data(conn, stream_id, :all) do
+    stream_pending = Map.get(conn.pending_window_updates, stream_id, 0)
+    do_acknowledge_data(conn, stream_id, stream_pending)
+  end
+
+  defp do_acknowledge_data(conn, _stream_id, 0) do
+    {:ok, conn}
+  end
+
+  defp do_acknowledge_data(conn, stream_id, bytes) when is_integer(bytes) and bytes > 0 do
+    stream_pending = Map.get(conn.pending_window_updates, stream_id, 0)
+    connection_pending = conn.pending_connection_window_update
+
+    # Clamp to available pending bytes
+    stream_bytes = min(bytes, stream_pending)
+    connection_bytes = min(bytes, connection_pending)
+
+    if stream_bytes > 0 or connection_bytes > 0 do
+      # Build frames
+      frames = []
+
+      frames =
+        if connection_bytes > 0 do
+          [Frame.encode(window_update(stream_id: 0, window_size_increment: connection_bytes)) | frames]
+        else
+          frames
+        end
+
+      frames =
+        if stream_bytes > 0 do
+          [Frame.encode(window_update(stream_id: stream_id, window_size_increment: stream_bytes)) | frames]
+        else
+          frames
+        end
+
+      # Send frames
+      if open?(conn) and frames != [] do
+        try do
+          conn = send!(conn, Enum.reverse(frames))
+
+          # Update pending counts
+          conn =
+            conn
+            |> put_in([Access.key!(:pending_window_updates), stream_id], stream_pending - stream_bytes)
+            |> put_in([Access.key!(:pending_connection_window_update)], connection_pending - connection_bytes)
+
+          {:ok, conn}
+        catch
+          :throw, {:mint, conn, error} -> {:error, conn, error}
+        end
+      else
+        {:ok, conn}
+      end
+    else
+      {:ok, conn}
+    end
+  end
+
+  @doc """
+  Acknowledges connection-level data only.
+
+  This sends a connection-level WINDOW_UPDATE without stream-level updates.
+  Useful when you want to allow more total data but control per-stream flow.
+
+  ## Examples
+
+      {:ok, conn} = Mint.HTTP2.acknowledge_connection_data(conn, :all)
+      {:ok, conn} = Mint.HTTP2.acknowledge_connection_data(conn, 65536)
+
+  """
+  @spec acknowledge_connection_data(t(), :all | pos_integer()) ::
+          {:ok, t()} | {:error, t(), Types.error()}
+  def acknowledge_connection_data(%__MODULE__{} = conn, :all) do
+    acknowledge_connection_data(conn, conn.pending_connection_window_update)
+  end
+
+  def acknowledge_connection_data(%__MODULE__{} = conn, 0) do
+    {:ok, conn}
+  end
+
+  def acknowledge_connection_data(%__MODULE__{} = conn, bytes)
+      when is_integer(bytes) and bytes > 0 do
+    connection_pending = conn.pending_connection_window_update
+    bytes_to_send = min(bytes, connection_pending)
+
+    if bytes_to_send > 0 and open?(conn) do
+      try do
+        frame = Frame.encode(window_update(stream_id: 0, window_size_increment: bytes_to_send))
+        conn = send!(conn, frame)
+        conn = put_in(conn.pending_connection_window_update, connection_pending - bytes_to_send)
+        {:ok, conn}
+      catch
+        :throw, {:mint, conn, error} -> {:error, conn, error}
+      end
+    else
+      {:ok, conn}
+    end
+  end
+
+  @doc """
+  Acknowledges data by stream ID (for pool implementations).
+
+  This is similar to `acknowledge_data/3` but takes a stream_id directly
+  instead of a request_ref. Useful when the caller tracks stream IDs.
+
+  ## Examples
+
+      {:ok, conn} = Mint.HTTP2.acknowledge_data_by_stream_id(conn, stream_id, :all)
+
+  """
+  @spec acknowledge_data_by_stream_id(t(), non_neg_integer(), :all | pos_integer()) ::
+          {:ok, t()} | {:error, t(), Types.error()}
+  def acknowledge_data_by_stream_id(%__MODULE__{} = conn, stream_id, bytes)
+      when is_integer(stream_id) and stream_id > 0 do
+    do_acknowledge_data(conn, stream_id, bytes)
+  end
+
+  @doc """
+  Sets whether WINDOW_UPDATE frames are sent automatically.
+
+  When `auto_window_update` is `true` (the default), Mint sends WINDOW_UPDATE
+  frames immediately upon receiving DATA frames. This is the standard behavior.
+
+  When `auto_window_update` is `false`, Mint accumulates received bytes and
+  you must call `acknowledge_data/3` to send WINDOW_UPDATE frames. This allows
+  implementing backpressure by controlling when the server can send more data.
+
+  **Warning:** When disabling auto window update, you MUST call `acknowledge_data/3`
+  periodically, or the server's send window will eventually reach zero and
+  transmission will stall.
+
+  ## Examples
+
+      # Disable automatic window updates for flow control
+      conn = Mint.HTTP2.set_auto_window_update(conn, false)
+
+      # Re-enable automatic window updates
+      conn = Mint.HTTP2.set_auto_window_update(conn, true)
+
+  """
+  @spec set_auto_window_update(t(), boolean()) :: t()
+  def set_auto_window_update(%__MODULE__{} = conn, auto_window_update)
+      when is_boolean(auto_window_update) do
+    %{conn | auto_window_update: auto_window_update}
+  end
+
+  @doc """
+  Returns whether automatic window updates are enabled.
+  """
+  @spec auto_window_update?(t()) :: boolean()
+  def auto_window_update?(%__MODULE__{} = conn) do
+    conn.auto_window_update
+  end
+
+  @doc """
   See `Mint.HTTP.stream/2`.
   """
   @impl true
@@ -968,6 +1201,7 @@ defmodule Mint.HTTP2 do
     scheme_string = Atom.to_string(scheme)
     mode = Keyword.get(opts, :mode, :active)
     log? = Keyword.get(opts, :log, false)
+    auto_window_update = Keyword.get(opts, :auto_window_update, true)
     client_settings_params = Keyword.get(opts, :client_settings, [])
     validate_client_settings!(client_settings_params)
     # If the port is the default for the scheme, don't add it to the :authority pseudo-header
@@ -988,6 +1222,11 @@ defmodule Mint.HTTP2 do
             "the :log option must be a boolean, got: #{inspect(log?)}"
     end
 
+    unless is_boolean(auto_window_update) do
+      raise ArgumentError,
+            "the :auto_window_update option must be a boolean, got: #{inspect(auto_window_update)}"
+    end
+
     conn = %__MODULE__{
       hostname: hostname,
       port: port,
@@ -997,7 +1236,8 @@ defmodule Mint.HTTP2 do
       mode: mode,
       scheme: scheme_string,
       state: :handshaking,
-      log: log?
+      log: log?,
+      auto_window_update: auto_window_update
     }
 
     with :ok <- Util.inet_opts(transport, socket),
@@ -1555,7 +1795,17 @@ defmodule Mint.HTTP2 do
 
     conn =
       if window_size_increment > 0 do
-        refill_client_windows(conn, stream_id, window_size_increment)
+        if conn.auto_window_update do
+          # Original behavior: immediately send WINDOW_UPDATE
+          refill_client_windows(conn, stream_id, window_size_increment)
+        else
+          # Flow control mode: defer WINDOW_UPDATE until acknowledge_data/3 is called
+          conn
+          |> update_in([Access.key!(:pending_window_updates)], fn pending ->
+            Map.update(pending, stream_id, window_size_increment, &(&1 + window_size_increment))
+          end)
+          |> update_in([Access.key!(:pending_connection_window_update)], &(&1 + window_size_increment))
+        end
       else
         conn
       end
@@ -2123,6 +2373,7 @@ defmodule Mint.HTTP2 do
   defp delete_stream(conn, stream) do
     conn = update_in(conn.streams, &Map.delete(&1, stream.id))
     conn = update_in(conn.ref_to_stream_id, &Map.delete(&1, stream.ref))
+    conn = update_in(conn.pending_window_updates, &Map.delete(&1, stream.id))
 
     stream_open? = stream.state in [:open, :half_closed_local, :half_closed_remote]
 

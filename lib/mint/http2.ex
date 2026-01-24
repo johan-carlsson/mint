@@ -976,6 +976,66 @@ defmodule Mint.HTTP2 do
   end
 
   @doc """
+  Acknowledges stream-level data only (no connection-level update).
+
+  This sends a stream-level WINDOW_UPDATE without updating the connection window.
+  Use this for per-stream backpressure control when you want to:
+  - Keep the connection window large (so fast streams aren't blocked)
+  - Control each stream's flow independently based on client speed
+
+  Typically used with `acknowledge_connection_data/2`:
+  - Call `acknowledge_connection_data/2` immediately when data arrives (keep pipe open)
+  - Call `acknowledge_stream_data/3` only when the client is ready for more
+
+  ## Examples
+
+      # When data arrives - always acknowledge connection level
+      {:ok, conn} = Mint.HTTP2.acknowledge_connection_data(conn, byte_size(data))
+
+      # Later, when client catches up - acknowledge stream level
+      {:ok, conn} = Mint.HTTP2.acknowledge_stream_data(conn, request_ref, pending_bytes)
+
+  """
+  @spec acknowledge_stream_data(t(), Types.request_ref(), :all | pos_integer()) ::
+          {:ok, t()} | {:error, t(), Types.error()}
+  def acknowledge_stream_data(%__MODULE__{} = conn, request_ref, bytes) do
+    case Map.fetch(conn.ref_to_stream_id, request_ref) do
+      {:ok, stream_id} ->
+        do_acknowledge_stream_only(conn, stream_id, bytes)
+
+      :error ->
+        {:error, conn, wrap_error({:stream_not_found, request_ref})}
+    end
+  end
+
+  defp do_acknowledge_stream_only(conn, stream_id, :all) do
+    stream_pending = Map.get(conn.pending_window_updates, stream_id, 0)
+    do_acknowledge_stream_only(conn, stream_id, stream_pending)
+  end
+
+  defp do_acknowledge_stream_only(conn, _stream_id, 0) do
+    {:ok, conn}
+  end
+
+  defp do_acknowledge_stream_only(conn, stream_id, bytes) when is_integer(bytes) and bytes > 0 do
+    stream_pending = Map.get(conn.pending_window_updates, stream_id, 0)
+    stream_bytes = min(bytes, stream_pending)
+
+    if stream_bytes > 0 and open?(conn) do
+      try do
+        frame = Frame.encode(window_update(stream_id: stream_id, window_size_increment: stream_bytes))
+        conn = send!(conn, frame)
+        conn = put_in(conn.pending_window_updates[stream_id], stream_pending - stream_bytes)
+        {:ok, conn}
+      catch
+        :throw, {:mint, conn, error} -> {:error, conn, error}
+      end
+    else
+      {:ok, conn}
+    end
+  end
+
+  @doc """
   Acknowledges data by stream ID (for pool implementations).
 
   This is similar to `acknowledge_data/3` but takes a stream_id directly

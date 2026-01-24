@@ -57,6 +57,65 @@ defmodule HTTP2.IntegrationTest do
     @describetag connect: {HttpBin.host(), HttpBin.https_port()},
                  transport_opts: HttpBin.https_transport_opts()
 
+    test "slow consumer: flow control with auto_window_update: false" do
+      transport_opts =
+        if Mint.Core.Transport.SSL.ssl_version() >= [10, 2] do
+          [{:versions, [:"tlsv1.2", :"tlsv1.3"]}]
+        else
+          []
+        end
+
+      # Connect with flow control enabled
+      assert {:ok, %HTTP2{} = conn} =
+               HTTP2.connect(:https, HttpBin.host(), HttpBin.https_port(),
+                 transport_opts: transport_opts ++ HttpBin.https_transport_opts(),
+                 auto_window_update: false
+               )
+
+      # Request a resource that returns data
+      assert {:ok, %HTTP2{} = conn, ref} = HTTP2.request(conn, "GET", "/bytes/1024", [], nil)
+
+      # Receive all responses manually
+      {conn, responses} = receive_all_responses(conn, [])
+
+      assert [{:status, ^ref, 200}, {:headers, ^ref, _headers} | rest] = responses
+
+      # Extract data responses
+      {data_responses, [{:done, ^ref}]} = Enum.split_while(rest, &match?({:data, ^ref, _}, &1))
+      total_bytes = Enum.reduce(data_responses, 0, fn {:data, _, data}, acc -> acc + byte_size(data) end)
+
+      # Verify we received data and it accumulated as pending
+      assert total_bytes > 0
+      assert HTTP2.get_pending_window_update(conn, :connection) == total_bytes
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0  # stream closed
+
+      # Acknowledge connection data
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_connection_data(conn)
+      assert HTTP2.get_pending_window_update(conn, :connection) == 0
+
+      assert HTTP2.open?(conn)
+    end
+
+    defp receive_all_responses(conn, acc) do
+      receive do
+        message ->
+          case HTTP2.stream(conn, message) do
+            {:ok, conn, responses} ->
+              acc = acc ++ responses
+              if Enum.any?(responses, &match?({:done, _}, &1)) do
+                {conn, acc}
+              else
+                receive_all_responses(conn, acc)
+              end
+
+            :unknown ->
+              receive_all_responses(conn, acc)
+          end
+      after
+        5000 -> {conn, acc}
+      end
+    end
+
     test "GET /user-agent", %{conn: conn} do
       assert {:ok, %HTTP2{} = conn, req_id} = HTTP2.request(conn, "GET", "/user-agent", [], nil)
 

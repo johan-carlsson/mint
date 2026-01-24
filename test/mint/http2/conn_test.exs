@@ -1774,6 +1774,496 @@ defmodule Mint.HTTP2Test do
     end
   end
 
+  describe "receive-side flow control" do
+    @tag connect_options: [auto_window_update: false]
+    test "with auto_window_update: false, no WINDOW_UPDATE is sent on DATA", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "hello")
+               ])
+
+      assert [{:status, ^ref, 200}, {:headers, ^ref, []}, {:data, ^ref, "hello"}] = responses
+
+      # No WINDOW_UPDATE should be sent automatically
+      assert_recv_frames []
+
+      # Pending bytes should be tracked
+      assert HTTP2.get_pending_window_update(conn, :connection) == 5
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 5
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_data/2 sends WINDOW_UPDATE for both connection and stream", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "hello world")
+               ])
+
+      # Acknowledge all pending data
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_data(conn, ref)
+
+      # Should receive WINDOW_UPDATE for both connection (stream 0) and stream
+      assert_recv_frames [
+        window_update(stream_id: 0, window_size_increment: 11),
+        window_update(stream_id: ^stream_id, window_size_increment: 11)
+      ]
+
+      # Pending should be cleared
+      assert HTTP2.get_pending_window_update(conn, :connection) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_connection_data/1 sends WINDOW_UPDATE for connection only", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "hello")
+               ])
+
+      # Acknowledge connection only
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_connection_data(conn)
+
+      # Should receive WINDOW_UPDATE only for connection (stream 0)
+      assert_recv_frames [window_update(stream_id: 0, window_size_increment: 5)]
+
+      # Connection pending cleared, stream pending remains
+      assert HTTP2.get_pending_window_update(conn, :connection) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 5
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_stream_data/2 sends WINDOW_UPDATE for stream only", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "hello")
+               ])
+
+      # Acknowledge stream only
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data(conn, ref)
+
+      # Should receive WINDOW_UPDATE only for stream
+      assert_recv_frames [window_update(stream_id: ^stream_id, window_size_increment: 5)]
+
+      # Stream pending cleared, connection pending remains
+      assert HTTP2.get_pending_window_update(conn, :connection) == 5
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "per-stream backpressure pattern: connection ack + selective stream ack", %{conn: conn} do
+      # Open two requests
+      {conn, ref1} = open_request(conn)
+      {conn, ref2} = open_request(conn)
+
+      assert_recv_frames [
+        headers(stream_id: stream_id1),
+        headers(stream_id: stream_id2)
+      ]
+
+      # Server sends data on both streams
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id1,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id1, data: "stream1"),
+                 headers(
+                   stream_id: stream_id2,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id2, data: "stream2")
+               ])
+
+      # Connection has 14 bytes pending (7 + 7)
+      assert HTTP2.get_pending_window_update(conn, :connection) == 14
+
+      # Acknowledge connection level (keeps all streams flowing)
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_connection_data(conn)
+
+      assert_recv_frames [window_update(stream_id: 0, window_size_increment: 14)]
+
+      # Only acknowledge stream 1 (stream 2 is "slow client")
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data(conn, ref1)
+
+      assert_recv_frames [window_update(stream_id: ^stream_id1, window_size_increment: 7)]
+
+      # Stream 1 is ready for more, stream 2 is throttled
+      assert HTTP2.get_pending_window_update(conn, {:request, ref1}) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, ref2}) == 7
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_stream_data_by_stream_id/2 works like acknowledge_stream_data/2", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "test data")
+               ])
+
+      # Acknowledge stream only using stream_id directly
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data_by_stream_id(conn, stream_id)
+
+      # Only stream-level WINDOW_UPDATE, no connection-level
+      assert_recv_frames [window_update(stream_id: ^stream_id, window_size_increment: 9)]
+
+      # Connection pending remains, stream pending cleared
+      assert HTTP2.get_pending_window_update(conn, :connection) == 9
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_data/2 returns error for unknown request", %{conn: conn} do
+      unknown_ref = make_ref()
+      assert {:error, %HTTP2{}, error} = HTTP2.acknowledge_data(conn, unknown_ref)
+      assert_http2_error error, {:stream_not_found, ^unknown_ref}
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "acknowledge_stream_data/2 returns error for unknown request", %{conn: conn} do
+      unknown_ref = make_ref()
+      assert {:error, %HTTP2{}, error} = HTTP2.acknowledge_stream_data(conn, unknown_ref)
+      assert_http2_error error, {:stream_not_found, ^unknown_ref}
+    end
+
+    test "set_auto_window_update/2 and auto_window_update?/1", %{conn: conn} do
+      # Default is true
+      assert HTTP2.auto_window_update?(conn) == true
+
+      # Disable
+      conn = HTTP2.set_auto_window_update(conn, false)
+      assert HTTP2.auto_window_update?(conn) == false
+
+      # Re-enable
+      conn = HTTP2.set_auto_window_update(conn, true)
+      assert HTTP2.auto_window_update?(conn) == true
+    end
+
+    test "get_pending_window_update/2 returns 0 for unknown request", %{conn: conn} do
+      assert HTTP2.get_pending_window_update(conn, {:request, make_ref()}) == 0
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "pending window updates are cleaned up when stream closes", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends data and closes stream
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 data(stream_id: stream_id, data: "hello", flags: set_flags(:data, [:end_stream]))
+               ])
+
+      assert [{:status, ^ref, 200}, {:headers, ^ref, []}, {:data, ^ref, "hello"}, {:done, ^ref}] =
+               responses
+
+      # Pending connection data remains, but stream data should be cleaned up
+      assert HTTP2.get_pending_window_update(conn, :connection) == 5
+      # Stream is closed, so pending is 0
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "slow consumer scenario: data accumulates until acknowledged", %{conn: conn} do
+      {conn, ref} = open_request(conn)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends headers
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 )
+               ])
+
+      # Simulate slow consumer: server sends multiple chunks, client doesn't acknowledge
+      chunk1 = :binary.copy(<<1>>, 1000)
+      chunk2 = :binary.copy(<<2>>, 2000)
+      chunk3 = :binary.copy(<<3>>, 3000)
+
+      assert {:ok, %HTTP2{} = conn, [{:data, ^ref, ^chunk1}]} =
+               stream_frames(conn, [data(stream_id: stream_id, data: chunk1)])
+
+      # No WINDOW_UPDATE sent, pending accumulates
+      assert_recv_frames []
+      assert HTTP2.get_pending_window_update(conn, :connection) == 1000
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 1000
+
+      assert {:ok, %HTTP2{} = conn, [{:data, ^ref, ^chunk2}]} =
+               stream_frames(conn, [data(stream_id: stream_id, data: chunk2)])
+
+      assert_recv_frames []
+      assert HTTP2.get_pending_window_update(conn, :connection) == 3000
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 3000
+
+      assert {:ok, %HTTP2{} = conn, [{:data, ^ref, ^chunk3}]} =
+               stream_frames(conn, [data(stream_id: stream_id, data: chunk3)])
+
+      assert_recv_frames []
+      assert HTTP2.get_pending_window_update(conn, :connection) == 6000
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 6000
+
+      # Now the "slow consumer" catches up and acknowledges all data
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_data(conn, ref)
+
+      # WINDOW_UPDATE frames should be sent for both connection and stream
+      assert_recv_frames [
+        window_update(stream_id: 0, window_size_increment: 6000),
+        window_update(stream_id: ^stream_id, window_size_increment: 6000)
+      ]
+
+      # Pending cleared
+      assert HTTP2.get_pending_window_update(conn, :connection) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, ref}) == 0
+
+      # Server can continue sending
+      chunk4 = :binary.copy(<<4>>, 500)
+
+      assert {:ok, %HTTP2{} = conn, [{:data, ^ref, ^chunk4}]} =
+               stream_frames(conn, [data(stream_id: stream_id, data: chunk4)])
+
+      assert HTTP2.get_pending_window_update(conn, :connection) == 500
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [auto_window_update: false]
+    test "slow consumer with per-stream backpressure: fast and slow streams", %{conn: conn} do
+      # Open two concurrent requests
+      {conn, fast_ref} = open_request(conn)
+      {conn, slow_ref} = open_request(conn)
+
+      assert_recv_frames [
+        headers(stream_id: fast_stream_id),
+        headers(stream_id: slow_stream_id)
+      ]
+
+      # Server sends headers for both
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 headers(
+                   stream_id: fast_stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 ),
+                 headers(
+                   stream_id: slow_stream_id,
+                   hbf: server_encode_headers([{":status", "200"}]),
+                   flags: set_flags(:headers, [:end_headers])
+                 )
+               ])
+
+      # Server sends data on both streams
+      fast_data = :binary.copy(<<1>>, 1000)
+      slow_data = :binary.copy(<<2>>, 1000)
+
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 data(stream_id: fast_stream_id, data: fast_data),
+                 data(stream_id: slow_stream_id, data: slow_data)
+               ])
+
+      # Total pending: 2000 bytes
+      assert HTTP2.get_pending_window_update(conn, :connection) == 2000
+
+      # Per-stream backpressure pattern:
+      # 1. Always acknowledge connection level (keeps pipe open for all streams)
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_connection_data(conn)
+
+      assert_recv_frames [window_update(stream_id: 0, window_size_increment: 2000)]
+
+      # 2. Fast client ready - acknowledge its stream
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data(conn, fast_ref)
+
+      assert_recv_frames [window_update(stream_id: ^fast_stream_id, window_size_increment: 1000)]
+
+      # 3. Slow client NOT ready - don't acknowledge its stream
+      #    (no call to acknowledge_stream_data for slow_ref)
+
+      # Verify state: fast stream ready for more, slow stream throttled
+      assert HTTP2.get_pending_window_update(conn, {:request, fast_ref}) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, slow_ref}) == 1000
+
+      # Server sends more data on both streams
+      assert {:ok, %HTTP2{} = conn, _responses} =
+               stream_frames(conn, [
+                 data(stream_id: fast_stream_id, data: fast_data),
+                 data(stream_id: slow_stream_id, data: slow_data)
+               ])
+
+      # Connection pending: 2000 (new data)
+      # Fast stream pending: 1000 (new data)
+      # Slow stream pending: 2000 (old 1000 + new 1000)
+      assert HTTP2.get_pending_window_update(conn, :connection) == 2000
+      assert HTTP2.get_pending_window_update(conn, {:request, fast_ref}) == 1000
+      assert HTTP2.get_pending_window_update(conn, {:request, slow_ref}) == 2000
+
+      # Eventually slow client catches up
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_connection_data(conn)
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data(conn, fast_ref)
+      assert {:ok, %HTTP2{} = conn} = HTTP2.acknowledge_stream_data(conn, slow_ref)
+
+      assert_recv_frames [
+        window_update(stream_id: 0, window_size_increment: 2000),
+        window_update(stream_id: ^fast_stream_id, window_size_increment: 1000),
+        window_update(stream_id: ^slow_stream_id, window_size_increment: 2000)
+      ]
+
+      # All caught up
+      assert HTTP2.get_pending_window_update(conn, :connection) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, fast_ref}) == 0
+      assert HTTP2.get_pending_window_update(conn, {:request, slow_ref}) == 0
+
+      assert HTTP2.open?(conn)
+    end
+  end
+
+  describe "outbound flow control notifications" do
+    test "by default, no window_update responses are emitted", %{conn: conn} do
+      {conn, ref} = open_request(conn, :stream)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends WINDOW_UPDATE for both connection and stream
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 window_update(stream_id: 0, window_size_increment: 1000),
+                 window_update(stream_id: stream_id, window_size_increment: 500)
+               ])
+
+      # No window_update responses by default
+      assert responses == []
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [notify_window_update: true]
+    test "with notify_window_update: true, connection-level WINDOW_UPDATE emits response", %{conn: conn} do
+      {conn, _ref} = open_request(conn, :stream)
+
+      assert_recv_frames [headers(stream_id: _stream_id)]
+
+      # Server sends connection-level WINDOW_UPDATE
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 window_update(stream_id: 0, window_size_increment: 1000)
+               ])
+
+      assert [{:window_update, :connection, 1000}] = responses
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [notify_window_update: true]
+    test "with notify_window_update: true, stream-level WINDOW_UPDATE emits response", %{conn: conn} do
+      {conn, ref} = open_request(conn, :stream)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends stream-level WINDOW_UPDATE
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 window_update(stream_id: stream_id, window_size_increment: 500)
+               ])
+
+      assert [{:window_update, {:stream, ^ref}, 500}] = responses
+
+      assert HTTP2.open?(conn)
+    end
+
+    @tag connect_options: [notify_window_update: true]
+    test "with notify_window_update: true, both connection and stream WINDOW_UPDATE emit responses", %{conn: conn} do
+      {conn, ref} = open_request(conn, :stream)
+
+      assert_recv_frames [headers(stream_id: stream_id)]
+
+      # Server sends WINDOW_UPDATE for both connection and stream
+      assert {:ok, %HTTP2{} = conn, responses} =
+               stream_frames(conn, [
+                 window_update(stream_id: 0, window_size_increment: 1000),
+                 window_update(stream_id: stream_id, window_size_increment: 500)
+               ])
+
+      assert [{:window_update, :connection, 1000}, {:window_update, {:stream, ^ref}, 500}] = responses
+
+      assert HTTP2.open?(conn)
+    end
+  end
+
   describe "settings" do
     test "put_settings/2 can be used to send settings to server", %{conn: conn} do
       {:ok, conn} =
